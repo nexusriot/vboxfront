@@ -9,6 +9,7 @@ from __future__ import annotations
 from PyQt6.QtWidgets import QFileDialog, QInputDialog, QLineEdit, QMessageBox
 import os
 
+from .operations import Operation
 from .commands import mediumio_formatfat_args, move_args, setlocation_args
 from .constants import DISK_EXT, KINDS
 from .disk_dialogs import BatchConvertDialog, ConvertDialog, ResizeDialog
@@ -94,7 +95,7 @@ class MediaEditMixin:
         m = self._require_selection()
         if not m or not self._require_idle():
             return
-        self.runner.run(["showmediuminfo", self.current_kind(), m.uuid])
+        self._run_single(["showmediuminfo", self.current_kind(), m.uuid], plan=False)
 
     def compact_selected(self):
         disks = self._require_selection_multi()
@@ -142,7 +143,7 @@ class MediaEditMixin:
         reported in one go rather than one refresh per disk.
         """
         if not self._run_queue(
-            [(["modifymedium", "disk", d.uuid, "--compact"], None, None) for d in disks],
+            [Operation(["modifymedium", "disk", d.uuid, "--compact"]) for d in disks],
             "compact the selected disks",
         ):
             return
@@ -218,7 +219,7 @@ class MediaEditMixin:
             target = args[3]  # clonemedium disk <source> <target>
             return target not in dlg.overwrite or self._clear_target(target)
 
-        self._run_queue([(c, None, None) for c in commands],
+        self._run_queue([Operation(c) for c in commands],
                         "convert the selected disks", before_each=prepare)
 
     def edit_properties_selected(self):
@@ -237,11 +238,11 @@ class MediaEditMixin:
             forward = dlg.commands_for(kind, medium)
             if not forward:
                 continue
-            undo = [(c, None, None) for c in dlg.undo_commands_for(kind, medium)]
+            undo = [Operation(c) for c in dlg.undo_commands_for(kind, medium)]
             # Recorded once the medium's first call succeeds: restoring a
             # field the batch never reached just re-sets its current value.
-            entries.append((forward[0], None, lambda u=undo: group.entries.extend(u)))
-            entries += [(c, None, None) for c in forward[1:]]
+            entries.append(Operation(forward[0], followup=lambda u=undo: group.entries.extend(u)))
+            entries += [Operation(c) for c in forward[1:]]
         if not entries:
             self.statusBar().showMessage("Properties unchanged.")
             return
@@ -261,9 +262,8 @@ class MediaEditMixin:
         if not self._require_idle():
             return
         old, name = m.location, os.path.basename(m.location) or m.uuid
-        self._followup = lambda: self._moved(m.uuid, old, path, name)
-        if not self._run_single(move_args(m.uuid, path), title="move"):
-            self._followup = None
+        self._run_single(move_args(m.uuid, path), title="move",
+                         followup=lambda: self._moved(m.uuid, old, path, name))
 
     def _moved(self, uuid: str, old: str, new: str, name: str, undoable: bool = True):
         """Follow a disk file to its new place: library entry, then undo."""
@@ -272,8 +272,9 @@ class MediaEditMixin:
                 add_library_path(kind, new)
         if undoable:
             group = self._open_undo_group(f"move of {name}")
-            group.entries.append((move_args(uuid, old), None,
-                                  lambda: self._moved(uuid, new, old, name, undoable=False)))
+            group.entries.append(Operation(
+                move_args(uuid, old),
+                followup=lambda: self._moved(uuid, new, old, name, undoable=False)))
             self._push_undo_group(group)
 
     def encrypt_selected(self):
@@ -286,7 +287,7 @@ class MediaEditMixin:
             return
         if result == EncryptDialog.CHECK_ONLY:
             args, stdin_data = dlg.check_command
-            self.runner.run(args, stdin_data)
+            self._run_single(args, stdin_data, plan=False)
             return
         args, stdin_data, secrets = dlg.command_parts()
         self._run_single(args, stdin_data, secrets, title="change encryption")
@@ -303,16 +304,15 @@ class MediaEditMixin:
         if not dlg.exec() or not dlg.command or not self._require_idle():
             return
         command = dlg.command
+        relocated = None
         if command[3:4] == ["--setlocation"] and m.location:
             name = os.path.basename(m.location) or m.uuid
 
             def relocated():
                 group = self._open_undo_group(f"re-pointing of {name}")
-                group.entries.append((setlocation_args(kind, m.uuid, m.location), None, None))
+                group.entries.append(Operation(setlocation_args(kind, m.uuid, m.location)))
                 self._push_undo_group(group)
-            self._followup = relocated
-        if not self._run_single(command, title="resolve"):
-            self._followup = None
+        self._run_single(command, title="resolve", followup=relocated)
 
     def open_uuid_tools(self):
         if not self._require_idle():
@@ -337,4 +337,4 @@ class MediaEditMixin:
         if not commands:
             self.statusBar().showMessage("Properties unchanged.")
             return
-        self._run_queue([(c, None, None) for c in commands])
+        self._run_queue([Operation(c) for c in commands])

@@ -18,7 +18,7 @@ from .watcher import RegistryWatcher, registry_path
 from .trash import TrashStore, allocated_bytes
 from .reports import space_report
 from .library_views import SavedFilterStore
-from .batches import BatchReport
+from .operations import Operation
 from .feature_dialogs import (
     TrashManagerDialog,
     RecoveryDialog,
@@ -54,6 +54,7 @@ class FeatureActionsMixin:
         self._undo_changes: list[UndoGroup] = []
         self.act_undo_change = self._action('Undo last change', self.undo_change, 'Ctrl+Shift+Z')
         self.act_undo_change.setEnabled(False)
+        self.menu_registry.add('media', 'remove', self.act_undo_change)
         self._trash_store = TrashStore()
         self._trash = self._trash_store.load()
         self._auto_purge_trash()
@@ -66,18 +67,12 @@ class FeatureActionsMixin:
             self._journal_error = str(e)
             self.runner.note(f'[recovery] cannot read the operation journal: {e}')
         self._active_operation = None
-        self._archive_context = None
-        self.runner.before_run = self._before_command
-        self._batch_report = None
-        self._batch_current = None
-        self._last_batch_prepare = None
-        file_menu = self.menuBar().actions()[0].menu()
-        media_menu = self.menuBar().actions()[1].menu()
-        file_menu.addSeparator()
-        for label, action in [('Operation recovery…', self.open_recovery),
-                              ('Batch results…', self.open_batch_results),
-                              ('Compare registry snapshot…', self.compare_snapshot)]:
-            file_menu.addAction(self._action(label, action))
+        reg = self.menu_registry
+        self.act_recovery = self._action('Operation recovery…', self.open_recovery)
+        self.act_batch_results = self._action('Batch results…', self.open_batch_results)
+        self.act_compare_snapshot = self._action('Compare registry snapshot…', self.compare_snapshot)
+        reg.add('file', 'history', self.act_batch_results)
+        reg.add('backup', 'recovery', self.act_recovery, self.act_compare_snapshot)
         self.registry_watcher = RegistryWatcher(registry_path(), self)
         self.registry_watcher.changed.connect(self._registry_file_changed)
         self.act_auto_refresh = QAction('Auto-refresh on registry change', self)
@@ -87,13 +82,13 @@ class FeatureActionsMixin:
             'another tool editing the registry')
         self.act_auto_refresh.setChecked(get_settings().value('ui/auto_refresh', True, bool))
         self.act_auto_refresh.toggled.connect(self._toggle_auto_refresh)
-        media_menu.insertAction(self.act_details, self.act_auto_refresh)
+        reg.add('view', 'refresh', self.act_auto_refresh)
         self.registry_watcher.set_enabled(self.act_auto_refresh.isChecked())
-        media_menu.insertAction(self.act_undo_delete, self.act_undo_change)
-        media_menu.addAction(self._action('Trash manager…', self.open_trash))
+        self.act_trash = self._action('Trash manager…', self.open_trash)
         self.act_space = self._action('Disk space report…', self.open_space_report)
-        media_menu.insertAction(self.act_health, self.act_space)
-        media_menu.addAction(self._action('VM storage…', self.open_vm_storage))
+        self.act_vm_storage = self._action('VM storage…', self.open_vm_storage)
+        reg.add('view', 'reports', self.act_space, self.act_vm_storage)
+        reg.add('maintenance', 'trash', self.act_trash)
         self._filter_store = SavedFilterStore()
         toolbar = self.filter_edit.parentWidget()
         # QToolBar owns the existing filter widget.
@@ -171,7 +166,7 @@ class FeatureActionsMixin:
         if group is None or not self._require_idle():
             return
         listing = '\n'.join(' '.join(shlex.quote(a) for a in ['VBoxManage', *args])
-                             for args, _stdin, _follow in group.entries)
+                             for args in (op.args for op in group.entries))
         if QMessageBox.question(self, 'Undo', f'Undo the {group.label}? This runs:\n\n{listing}'
                                 ) != QMessageBox.StandardButton.Yes:
             return
@@ -203,7 +198,7 @@ class FeatureActionsMixin:
         while one runs, while a refresh is under way or just after it is ours
         and skipped — otherwise every command would refresh twice.
         """
-        if (self.runner.is_busy() or self._refreshing or self._cmd_queue
+        if (self.operations.busy or self._refreshing
                 or time.monotonic() < self._watch_quiet_until):
             return
         self.runner.note('[registry] VirtualBox.xml changed outside this window; refreshing')
@@ -257,17 +252,18 @@ class FeatureActionsMixin:
             if os.path.lexists(op.target) and not self._clear_target(op.target):
                 stream.close()
                 return
-            self._archive_context = (op.source_archive, op.size)
-            self._pending_library_add = ('disk', op.target)
-            self.runner.run(op.args, stdin_stream=stream, stdin_total=op.size)
+            self._run_single(Operation(list(op.args), stdin_stream=stream, stdin_total=op.size,
+                                       library_add=('disk', op.target),
+                                       archive=(op.source_archive, op.size)), plan=False)
         else:
             if os.path.lexists(op.target) and not self._clear_target(op.target):
                 return
-            if op.args and op.args[0] == 'convertfromraw':
-                self._pending_library_add = ('disk', op.target)
-            self.runner.run(op.args)
+            library_add = ('disk', op.target) if op.args and op.args[0] == 'convertfromraw' else None
+            self._run_single(Operation(list(op.args), library_add=library_add), plan=False)
 
-    def _before_command(self, args):
+    def _before_command(self, operation):
+        """Journal a command that writes an output file, before it starts."""
+        args = operation.args
         target = ''
         if args and args[0] == 'clonemedium' and '--existing' not in args and len(args) > 3:
             target = args[3]
@@ -277,8 +273,7 @@ class FeatureActionsMixin:
             return
         if self.operation_journal is None:
             raise OSError('Recovery journal unavailable: ' + self._journal_error)
-        archive, size = self._archive_context or ('', 0)
-        self._archive_context = None
+        archive, size = operation.archive or ('', 0)
         if self._active_operation is None:
             self._active_operation = self.operation_journal.begin(args, target,
                 source_archive=archive, size=size)
@@ -303,16 +298,26 @@ class FeatureActionsMixin:
             self.runner.note(f'[recovery] {op.error}; partial: {op.partial or "none"}; original restored when a backup existed')
         return result
 
+    def batch_reports(self) -> list:
+        """Recent batches, newest first; the live one keeps its operations."""
+        live = self.operations.report
+        reports = [r for r in self.operations.store.load() if not live or r.id != live.id]
+        if live:
+            reports.append(live)
+        return list(reversed(reports))
+
     def open_batch_results(self):
-        if not self._batch_report:
+        reports = self.batch_reports()
+        if not reports:
             QMessageBox.information(self, 'Batch results', 'No batch has run yet.')
             return
         if not self._require_idle():
             return
-        dlg = BatchResultsDialog(self._batch_report, self)
+        dlg = BatchResultsDialog(reports, self)
         dlg.exec()
-        if dlg.retry:
-            self._run_queue(dlg.retry, 'retry failed commands', before_each=self._last_batch_prepare)
+        if dlg.retry and not dlg.selected_report().restored:
+            self._run_queue(dlg.retry, 'retry failed commands',
+                            before_each=self.operations.last_prepare)
 
     def compare_snapshot(self):
         path, _ = QFileDialog.getOpenFileName(self, 'Compare registry snapshot', snapshot_dir(), 'JSON snapshots (*.json)')
@@ -354,5 +359,5 @@ class FeatureActionsMixin:
                 return
             args = (attach_args(slot.vm, slot.controller, slot.port, slot.device, kind, medium)
                     if operation == 'attach' else detach_args(slot.vm, slot.controller, slot.port, slot.device))
-            self._run_queue([(args, None, None)], f'{operation} VM storage')
+            self._run_queue([Operation(args)], f'{operation} VM storage')
         self._capture(['showvminfo', slot.vm, '--machinereadable'], checked)

@@ -83,7 +83,18 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
       - name: Build
+        if: runner.os != 'Windows'
         run: python -m PyInstaller --noconfirm --clean --distpath dist --workpath build/pyi vboxfront.spec
+      - name: Build the exe and installer
+        # The same script as `make windows-installer`; Inno Setup 6 comes
+        # preinstalled on GitHub's Windows runners, and is installed if not.
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if [ ! -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ]; then
+            choco install innosetup --no-progress -y
+          fi
+          bash scripts/build-windows.sh installer
       - name: Smoke test the CLI entry point
         # The windowed Windows build has no console to print to, so the
         # check runs from source there; the macOS binary is run itself.
@@ -99,6 +110,7 @@ jobs:
           name: vboxfront-${{ runner.os }}
           path: |
             dist/vboxfront.exe
+            dist/vboxfront-*-setup.exe
             dist/vboxfront.app
             dist/vboxfront
           if-no-files-found: ignore

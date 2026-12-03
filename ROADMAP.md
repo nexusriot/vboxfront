@@ -77,7 +77,7 @@ The original trash and session undo arrived in 1.8.0.
       against a *stateful* fake VBoxManage — a registry that persists and
       real image files — so a workflow is checked by what it changed, not by
       what it printed. The initial suite had 40 scenarios; the current suite
-      has 107. Container execution needs no VirtualBox, display or network and
+      has 109. Container execution needs no VirtualBox, display or network and
       is also a CI job.
 
 ## Correctness / polish
@@ -211,6 +211,39 @@ The original feature proposals are delivered. Registry snapshots live in the
 per-user data directory. Long operations use a window alert; native desktop
 notifications remain a possible enhancement.
 
+## Delivered in 1.14.0 (2026-12-03)
+
+- [x] **M** — Contract suite against the real VBoxManage (`make contract`,
+      24 tests, private VBOX_USER_HOME, fixture recording); green on 7.2.22.
+      Opt-in only, every call refused outside the run's folder; the guard is
+      unit-tested and checked end to end against a logging fake.
+- [x] **S** — Windows exe and Inno Setup installer (`make windows-exe`,
+      `make windows-installer`); CI builds and uploads the installer.
+- [ ] **S** — A CI job for the contract suite (VirtualBox from the distro on
+      a Linux runner; no VM is started, so no kernel module should be needed).
+- [ ] **S** — Sign the Windows exe and installer.
+
+## Delivered in 1.13.0 (2026-12-03)
+
+- [x] **Operation model**: a typed `Operation` (args, secrets, follow-up,
+      library add, journal context) and an `OperationController` that owns
+      the queue, plan mode, batch report, history and follow-ups. Removes the
+      shared `_followup` / `_pending_library_add` slots and the tuple queue.
+- [x] **Menus by name**: `MenuRegistry` replaces positional
+      `menuBar().actions()[i]` lookups; menus split into File / View / Media /
+      Maintenance / Backup.
+- [x] **Persistent batch results**: the last 20 batches survive restarts; an
+      unfinished one reads back as interrupted. Retry stays same-session
+      (follow-ups are code); earlier batches copy as a script.
+- [x] **Command palette** (Ctrl+Shift+P) over the menu registry.
+- [x] **Reclaim estimate** from the VDI block map, checked byte-for-byte
+      against a real compact on 7.2.22; GUI and `vboxfront reclaim`.
+- [x] **Header and partition inspector**: `dumphdinfo` + MBR/GPT +
+      filesystem signatures with zeroing advice; GUI and `vboxfront inspect`.
+- [ ] **S** — Follow logical partitions inside an MBR extended partition.
+- [ ] **S** — Offer reclaim figures in the Disk space report's compact
+      candidates.
+
 ## Delivered in 1.12.0 (2026-11-27)
 
 - [x] **Find by UUID…** in Resolve: search folders for a moved image by the
@@ -265,9 +298,8 @@ notifications remain a possible enhancement.
 - [x] Named saved filters with apply/replace/delete controls.
 - [x] Batch outcome summary with guarded retry of selected failures.
 
-Still open: whole-image backup for multi-file formats, rollback for in-place
-`--existing` clones, and persistent batch outcomes (file failures are persistent;
-the complete batch report lasts for the window session).
+Still open: rollback for in-place `--existing` clones. (Whole-image backup
+arrived as bundles in 1.12.0; persistent batch outcomes in 1.13.0.)
 
 ## Packaging / project
 

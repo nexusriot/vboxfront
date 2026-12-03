@@ -21,6 +21,7 @@ from .commands import list_media_args, plan_script, setlocation_args
 from .constants import KINDS
 from .domain import (
     discard_fix_plan,
+    format_bytes,
     health_findings,
     health_report,
     history_for,
@@ -57,9 +58,10 @@ from .trash import TrashStore, allocated_bytes
 from .version import APP_VERSION
 
 COMMANDS = ("list", "health", "space", "compact-all", "verify", "locate", "chain",
-            "history", "fix-discard", "backup", "restore", "verify-bundle", "settings")
+            "history", "fix-discard", "backup", "restore", "verify-bundle", "settings",
+            "reclaim", "inspect")
 #: Commands that work from files and settings alone, with no VBoxManage.
-OFFLINE = ("history", "verify-bundle", "settings")
+OFFLINE = ("history", "verify-bundle", "settings", "reclaim")
 TIMEOUT = 120
 
 
@@ -214,6 +216,76 @@ def resolve_medium(media: dict, token: str):
             if rec.uuid.lower() == want or (rec.location and same_file(rec.location, token)):
                 return kind, rec
     raise CliError(f"{token} is not a registered medium")
+
+
+def cmd_reclaim(args, _vbm, out) -> int:
+    """Estimate what compacting would free; needs VBoxManage only for UUIDs."""
+    import json
+    from .reclaim import estimate_reclaim, reclaim_advice
+
+    targets: list[tuple[str, bool]] = []
+    tokens = list(args.media or [])
+    if args.all or any(not os.path.isfile(t) for t in tokens):
+        media = load_media(require_vbm())
+        if args.all:
+            targets += [(r.location, r.encryption not in ("", "disabled"))
+                        for r in media["disk"] if r.fmt.upper() == "VDI" and r.location]
+        for token in tokens:
+            if os.path.isfile(token):
+                rec = next((r for r in media["disk"] if r.location
+                            and same_file(r.location, token)), None)
+                targets.append((token, bool(rec and rec.encryption not in ("", "disabled"))))
+            else:
+                kind, rec = resolve_medium(media, token)
+                if kind != "disk":
+                    raise CliError(f"{token} is not a hard disk")
+                targets.append((rec.location, rec.encryption not in ("", "disabled")))
+    else:
+        targets = [(t, False) for t in tokens]
+    if not targets:
+        raise CliError("name one or more VDI images, or pass --all")
+    estimates = [estimate_reclaim(path, encrypted=enc) for path, enc in targets]
+    if args.json:
+        out.write(json.dumps([e.to_dict() for e in estimates], indent=2) + "\n")
+    else:
+        for e in estimates:
+            freed = format_bytes(e.reclaimable_bytes) or "0 B"
+            head = f"{e.path}: " + (f"{freed} reclaimable ({e.zero_blocks} of "
+                                    f"{e.allocated} allocated blocks are zero)"
+                                    if not e.error else "")
+            out.write(head + f"{' — ' if not e.error else ''}{reclaim_advice(e)}\n")
+        total = sum(e.reclaimable_bytes for e in estimates)
+        if len(estimates) > 1:
+            out.write(f"total: {format_bytes(total) or '0 B'}\n")
+    return 1 if any(e.error for e in estimates) else 0
+
+
+def cmd_inspect(args, vbm, out) -> int:
+    """Header fields, partition table and filesystems of one image."""
+    import json
+    from dataclasses import asdict
+    from .imageinfo import inspect_image, report_text
+
+    if os.path.isfile(args.medium):
+        kind, medium, path, capacity, encrypted = "disk", args.medium, args.medium, 0, False
+        if args.kind:
+            kind = args.kind
+    else:
+        kind, rec = resolve_medium(load_media(vbm), args.medium)
+        medium, path = rec.uuid, rec.location if os.path.isfile(rec.location) else ""
+        capacity = (parse_capacity_mb(rec.capacity) or 0) * 1024 * 1024
+        encrypted = rec.encryption not in ("", "disabled")
+    password = ""
+    if args.password_file:
+        with open(args.password_file, encoding="utf-8") as handle:
+            password = handle.readline().rstrip("\n")
+    report = inspect_image(vbm, kind, medium, path, capacity=capacity,
+                           password=password, encrypted=encrypted)
+    if args.json:
+        out.write(json.dumps(asdict(report), indent=2) + "\n")
+    else:
+        out.write(report_text(report))
+    return 1 if report.problems and not report.table and not report.header else 0
 
 
 def search_folders(args, location: str) -> list[str]:
@@ -500,6 +572,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="import: replace library/filters/folders instead of merging")
     p.add_argument("--only", metavar="SECTIONS",
                    help="import: comma-separated, from " + ",".join(settings_io.SECTIONS))
+    p = sub.add_parser("reclaim", help="estimate what compacting VDIs would free, by reading "
+                                       "their zero blocks (no VBoxManage for plain files)")
+    p.add_argument("media", nargs="*", help="VDI files, or registered UUIDs/paths")
+    p.add_argument("--all", action="store_true", help="every registered VDI")
+    p.add_argument("--json", action="store_true")
+    p = sub.add_parser("inspect", help="an image's header, partition table and filesystems "
+                                       "(read-only)")
+    p.add_argument("medium", help="registered medium (UUID or path), or an image file")
+    p.add_argument("--kind", choices=KINDS, help="for a plain file: what kind of image")
+    p.add_argument("--password-file", metavar="FILE",
+                   help="first line is the password of an encrypted medium")
+    p.add_argument("--json", action="store_true")
     return parser
 
 
@@ -508,7 +592,7 @@ HANDLERS = {"list": cmd_list, "health": cmd_health, "space": cmd_space,
             "locate": cmd_locate, "chain": cmd_chain, "history": cmd_history,
             "fix-discard": cmd_fix_discard, "backup": cmd_backup,
             "restore": cmd_restore, "verify-bundle": cmd_verify_bundle,
-            "settings": cmd_settings}
+            "settings": cmd_settings, "reclaim": cmd_reclaim, "inspect": cmd_inspect}
 
 
 def wants_cli(argv: list[str]) -> bool:

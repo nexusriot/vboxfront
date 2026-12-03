@@ -6,6 +6,7 @@ import os
 
 from PyQt6.QtWidgets import QFileDialog, QMessageBox
 
+from .operations import Operation
 from . import bundles, settings_io
 from .app_dialogs import CommandHistoryDialog
 from .constants import KINDS
@@ -23,18 +24,12 @@ from .tools_dialogs import (
 
 class ToolsActionsMixin:
     def _init_tools(self):
-        file_menu = self.menuBar().actions()[0].menu()
-        media_menu = self.menuBar().actions()[1].menu()
+        reg = self.menu_registry
         self.act_export_settings = self._action("Export settings…", self.export_settings)
         self.act_import_settings = self._action("Import settings…", self.import_settings)
         self.act_restore_bundle = self._action("Restore bundle…", self.restore_bundle)
         self.act_verify_bundle = self._action("Verify bundle…", self.verify_bundle)
-        anchor = self.act_settings
-        for act in (self.act_export_settings, self.act_import_settings):
-            file_menu.insertAction(anchor, act)
-        file_menu.addSeparator()
-        file_menu.addAction(self.act_restore_bundle)
-        file_menu.addAction(self.act_verify_bundle)
+        reg.add("file", "settings", self.act_export_settings, self.act_import_settings)
 
         self.act_medium_history = self._action("History of this medium…",
                                                self.open_medium_history)
@@ -44,11 +39,11 @@ class ToolsActionsMixin:
                                                   self.repair_chain_from_file)
         self.act_fix_trim = self._action("Enable TRIM on attached disks…",
                                          self.fix_discard_flags)
-        media_menu.insertAction(self.act_health, self.act_fix_trim)
-        media_menu.insertAction(self.act_attach, self.act_repair_chain)
-        media_menu.insertAction(self.act_attach, self.act_backup)
-        media_menu.insertAction(self.act_attach, self.act_medium_history)
-        media_menu.insertAction(self.act_orphans, self.act_repair_chain_file)
+        reg.add("media", "inspect", self.act_medium_history)
+        reg.add("maintenance", "health", self.act_fix_trim)
+        reg.add("maintenance", "repair", self.act_repair_chain, self.act_repair_chain_file)
+        reg.add("backup", "bundles", self.act_backup, self.act_restore_bundle,
+                self.act_verify_bundle)
 
     def _tools_context_actions(self):
         return [self.act_medium_history, self.act_repair_chain, self.act_backup]
@@ -111,7 +106,7 @@ class ToolsActionsMixin:
         dlg = CommandHistoryDialog(self, history_for(load_history(), m),
                                    f"History of {name}")
         if dlg.exec() and dlg.rerun and self._require_idle():
-            self.runner.run(dlg.rerun)
+            self._run_single(dlg.rerun, plan=False)
 
     # -- TRIM ------------------------------------------------------------
     def fix_discard_flags(self):
@@ -142,7 +137,7 @@ class ToolsActionsMixin:
                     return
                 if not dlg.exec() or not dlg.commands or not self._require_idle():
                     return
-                self._run_queue([(c, None, None) for c in dlg.commands],
+                self._run_queue([Operation(c) for c in dlg.commands],
                                 "enable TRIM pass-through")
 
             self._collect_vminfo([uuid for _name, uuid in vms], infos_ready)
@@ -191,8 +186,8 @@ class ToolsActionsMixin:
         if not commands:
             add_to_library()
             return
-        entries = [(c, None, None) for c in commands]
-        entries[-1] = (commands[-1], None, add_to_library if register else None)
+        entries = [Operation(c) for c in commands]
+        entries[-1].followup = add_to_library if register else None
         self._snapshot_registry("chain repair")
         self._run_queue(entries, "re-point the chain's moved images")
 

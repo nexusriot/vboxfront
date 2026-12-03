@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from PyQt6.QtWidgets import QMessageBox
 
+from .operations import Operation
 from .app_dialogs import HealthDialog, OrphanScanDialog
 from .commands import repairhd_args
 from .constants import KINDS
@@ -41,8 +42,9 @@ class HealthActionsMixin:
             # No trash batch: the file is already gone, so there is nothing
             # to move aside — the follow-up only prunes the library entry.
             self._run_queue(
-                [(["closemedium", kind, uuid], None,
-                  self._removal_followup(kind, self._location_of(kind, uuid), None))
+                [Operation(["closemedium", kind, uuid],
+                           followup=self._removal_followup(
+                               kind, self._location_of(kind, uuid), None))
                  for kind, uuid in dlg.prune],
                 "unregister media whose file is gone",
             )
@@ -64,7 +66,7 @@ class HealthActionsMixin:
             # safe to queue unattended.
             self.runner.note(dlg.dry_run_caveat())
             self._run_queue(
-                [(repairhd_args(path, fmt="VDI", dry_run=True), None, None)
+                [Operation(repairhd_args(path, fmt="VDI", dry_run=True))
                  for path in dlg.dry_run_paths],
                 "check the VDI images",
             )

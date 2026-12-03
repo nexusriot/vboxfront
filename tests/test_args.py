@@ -243,7 +243,8 @@ class VersionTest(unittest.TestCase):
 
     def test_build_inputs_do_not_hardcode_a_version(self):
         # The spec and the build scripts must read APP_VERSION, not repeat it.
-        for name in ("vboxfront.spec", "scripts/build-deb.sh", "Makefile"):
+        for name in ("vboxfront.spec", "scripts/build-deb.sh", "Makefile",
+                     "scripts/build-windows.sh", "scripts/windows/vboxfront.iss"):
             text = (self.root / name).read_text()
             self.assertNotIn(APP_VERSION, text, f"{name} restates the version")
             self.assertIn("APP_VERSION", text, f"{name} does not read APP_VERSION")

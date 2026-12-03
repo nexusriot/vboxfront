@@ -8,6 +8,7 @@ from __future__ import annotations
 from PyQt6.QtWidgets import QInputDialog, QMessageBox
 import os
 
+from .operations import Operation
 from .attach_dialog import AttachDialog
 from .commands import detach_args
 from .domain import (
@@ -52,7 +53,7 @@ class AttachActionsMixin:
                     if self._require_idle():
                         self._run_single(commands[0], title="attach")
                     return
-                self._run_queue([(c, None, None) for c in commands],
+                self._run_queue([Operation(c) for c in commands],
                                 "attach the selected media")
 
             self._capture(["list", "runningvms"], running_done)
@@ -169,7 +170,7 @@ class AttachActionsMixin:
                     missing.append(f"{os.path.basename(m.location) or m.uuid} in {vm_name}")
                     continue
                 ctl, port, device = slot
-                entries.append((detach_args(vm_uuid, ctl, port, device), None, None))
+                entries.append(Operation(detach_args(vm_uuid, ctl, port, device)))
             if missing:
                 self.runner.note(
                     "[detach] could not locate: " + "; ".join(missing)

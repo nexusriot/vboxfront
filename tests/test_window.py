@@ -282,7 +282,7 @@ class MainWindowTest(FakeVBoxManageTest):
         ):
             w.compact_all_vdis()
         self.assertTrue(
-            wait_until(lambda: not w.runner.is_busy() and not w._cmd_queue
+            wait_until(lambda: not w.runner.is_busy() and not w.operations.queue
                        and not w._refreshing),
             "compact queue did not drain",
         )
@@ -455,7 +455,7 @@ class MainWindowTest(FakeVBoxManageTest):
         self.assertEqual(len(commands), 2, "type and autoreset are separate calls")
         w._run_queue([(c, None, None) for c in commands])
         self.assertTrue(
-            wait_until(lambda: not w.runner.is_busy() and not w._cmd_queue
+            wait_until(lambda: not w.runner.is_busy() and not w.operations.queue
                        and not w._refreshing),
             "properties queue did not drain",
         )
@@ -617,7 +617,7 @@ class MainWindowTest(FakeVBoxManageTest):
         self.assertTrue(
             wait_until(lambda: not w.runner.is_busy() and not w._refreshing)
         )
-        self.assertIsNone(w._pending_library_add)
+        self.assertIsNone(w.operations.current)
         self.assertEqual(load_library("floppy"), [])
 
     def test_selection_survives_refresh(self):
@@ -657,7 +657,7 @@ class BatchOperationTest(FakeVBoxManageTest):
                                return_value=QMessageBox.StandardButton.Yes):
             w.compact_selected()
         self.assertTrue(
-            wait_until(lambda: not w.runner.is_busy() and not w._cmd_queue
+            wait_until(lambda: not w.runner.is_busy() and not w.operations.queue
                        and not w._refreshing),
             "compact queue did not drain",
         )
@@ -675,7 +675,7 @@ class BatchOperationTest(FakeVBoxManageTest):
         self.select(w, "aaaaaaaa-1111-1111-1111-111111111111")
         w.compact_selected()
         self.assertTrue(
-            wait_until(lambda: not w.runner.is_busy() and not w._cmd_queue
+            wait_until(lambda: not w.runner.is_busy() and not w.operations.queue
                        and not w._refreshing and not w._size_before),
             "compact did not finish",
         )
@@ -691,7 +691,7 @@ class BatchOperationTest(FakeVBoxManageTest):
         self.assertTrue(wait_until(lambda: w.runner.is_busy()))
         w.runner.cancel()
         self.assertTrue(wait_until(lambda: not w.runner.is_busy()))
-        self.assertEqual(w._cmd_queue, [], "the queue survived a failure")
+        self.assertEqual(w.operations.queue, [], "the queue survived a failure")
         with open(self.log) as f:
             self.assertNotIn("never", f.read())
 
@@ -706,7 +706,7 @@ class BatchOperationTest(FakeVBoxManageTest):
             (["modifymedium", "disk", "b", "--compact"], None, lambda: done.append("b")),
         ])
         self.assertTrue(
-            wait_until(lambda: not w.runner.is_busy() and not w._cmd_queue
+            wait_until(lambda: not w.runner.is_busy() and not w.operations.queue
                        and not w._refreshing),
             "queue did not drain",
         )
@@ -722,7 +722,7 @@ class BatchOperationTest(FakeVBoxManageTest):
              mock.patch.object(RemoveDialog, "exec", return_value=1):
             w.remove_selected()
         self.assertTrue(
-            wait_until(lambda: not w.runner.is_busy() and not w._cmd_queue
+            wait_until(lambda: not w.runner.is_busy() and not w.operations.queue
                        and not w._refreshing),
             "remove queue did not drain",
         )
@@ -747,7 +747,7 @@ class BatchOperationTest(FakeVBoxManageTest):
         with mock.patch.object(RemoveDialog, "exec", return_value=1):
             w.remove_selected()
         self.assertTrue(
-            wait_until(lambda: not w.runner.is_busy() and not w._cmd_queue
+            wait_until(lambda: not w.runner.is_busy() and not w.operations.queue
                        and not w._refreshing),
             "remove did not finish",
         )
@@ -904,7 +904,7 @@ class TrashDeleteTest(FakeVBoxManageTest):
         with mock.patch.object(RemoveDialog, "exec", fake_exec):
             w.remove_selected()
         self.assertTrue(
-            wait_until(lambda: not w.runner.is_busy() and not w._cmd_queue
+            wait_until(lambda: not w.runner.is_busy() and not w.operations.queue
                        and not w._refreshing),
             "the remove queue did not drain",
         )
@@ -992,7 +992,7 @@ class TrashDeleteTest(FakeVBoxManageTest):
         with mock.patch.object(RemoveDialog, "exec", return_value=1):
             w.remove_selected()
         self.assertTrue(
-            wait_until(lambda: not w.runner.is_busy() and not w._cmd_queue
+            wait_until(lambda: not w.runner.is_busy() and not w.operations.queue
                        and not w._refreshing)
         )
         self.assertTrue(os.path.exists(self.first))
@@ -1165,7 +1165,7 @@ class HealthAndScanTest(FakeVBoxManageTest):
         ):
             w.open_health()
         self.assertTrue(
-            wait_until(lambda: not w.runner.is_busy() and not w._cmd_queue
+            wait_until(lambda: not w.runner.is_busy() and not w.operations.queue
                        and not w._refreshing),
             "dry run queue did not drain",
         )
@@ -1355,7 +1355,7 @@ class VisibleQueueTest(FakeVBoxManageTest):
         self.assertEqual(w.runner.queue_list.count(), 3, "three left behind one")
         self.assertIn("uuid-1", w.runner.queue_list.item(0).text())
         self.assertTrue(wait_until(
-            lambda: not w.runner.is_busy() and not w._cmd_queue and not w._refreshing))
+            lambda: not w.runner.is_busy() and not w.operations.queue and not w._refreshing))
         self.assertEqual(w.runner.queue_list.count(), 0, "drained queue still shown")
 
     def test_skipping_drops_the_rest_and_leaves_the_running_one(self):
@@ -1363,11 +1363,11 @@ class VisibleQueueTest(FakeVBoxManageTest):
         w._run_queue([(["hang"], None, None)]
                      + [(["modifymedium", "disk", "x", "--compact"], None, None)] * 3)
         self.assertTrue(wait_until(lambda: w.runner.is_busy()))
-        self.assertEqual(len(w._cmd_queue), 3)
+        self.assertEqual(len(w.operations.queue), 3)
 
         w.runner.skip_btn.click()
 
-        self.assertEqual(w._cmd_queue, [])
+        self.assertEqual(w.operations.queue, [])
         self.assertIn("[queue] skipped 3", w.runner.output.toPlainText())
         self.assertTrue(w.runner.is_busy(), "the running command must be left alone")
         w.runner.cancel()
@@ -1409,7 +1409,6 @@ class PlanModeTest(FakeVBoxManageTest):
         secret = os.path.join(self.workdir, "pw")
         with open(secret, "w") as handle:
             handle.write("hunter2")
-        w._followup = lambda: self.fail("a declined command's follow-up ran")
         seen = {}
 
         def fake_exec(dlg):
@@ -1420,11 +1419,12 @@ class PlanModeTest(FakeVBoxManageTest):
         with mock.patch.object(vboxfront.PlanDialog, "exec", fake_exec):
             started = w._run_single(
                 ["encryptmedium", "x", "--newpassword", secret], None, [secret],
-                title="change encryption")
+                title="change encryption",
+                followup=lambda: self.fail("a declined command's follow-up ran"))
         self.assertFalse(started)
         self.assertEqual(seen["commands"], [["encryptmedium", "x", "--newpassword", secret]])
         self.assertTrue(any("not part of the script" in t for t in seen["labels"]))
-        self.assertIsNone(w._followup)
+        self.assertIsNone(w.operations.current)
         self.assertFalse(os.path.exists(secret), "a declined command's password file stays")
         self.assertEqual(len(self.calls_log()), before)
         self.assertIn("nothing was run", w.statusBar().currentMessage())
@@ -1479,7 +1479,7 @@ class RegistrySnapshotTest(FakeVBoxManageTest):
         with mock.patch("vboxfront_app.removal.RemoveDialog", Stub):
             w.remove_selected()
         self.assertTrue(wait_until(
-            lambda: not w.runner.is_busy() and not w._cmd_queue and not w._refreshing))
+            lambda: not w.runner.is_busy() and not w.operations.queue and not w._refreshing))
 
         written = [f for f in os.listdir(vboxfront.snapshot_dir())
                    if f.endswith("-remove-media.json")]
@@ -1680,7 +1680,7 @@ class ReviewRegressionTest(FakeVBoxManageTest):
             self.assertFalse(os.path.exists(targets[0]))
             self.assertTrue(os.path.exists(targets[1]))
             w.skip_queue()
-            w._on_runner_finished(1)
+            w.runner.finished.emit(1)
         self.assertTrue(os.path.exists(targets[1]))
 
     def test_plan_convert_run_prepares_targets_and_takes_snapshot(self):
@@ -1698,10 +1698,10 @@ class ReviewRegressionTest(FakeVBoxManageTest):
              mock.patch.object(w.runner, 'run', return_value=True):
             w._convert_batch(w.media['disk'][:2])
             clear.assert_called_once_with(commands[0][3])
-            w._on_runner_finished(0)
+            w.runner.finished.emit(0)
             self.assertEqual(clear.call_args_list, [mock.call(c[3]) for c in commands])
             snapshot.assert_called_once_with('batch convert')
-            w._on_runner_finished(0)
+            w.runner.finished.emit(0)
 
     def test_plan_convert_cancel_keeps_every_target(self):
         w = self.make_window()
@@ -1829,8 +1829,8 @@ class ReviewRegressionTest(FakeVBoxManageTest):
                                    before_each=lambda args: False)
         self.assertFalse(started)
         run.assert_not_called()
-        self.assertEqual(w._cmd_queue, [])
-        self.assertIsNone(w._followup)
+        self.assertEqual(w.operations.queue, [])
+        self.assertIsNone(w.operations.current)
 
     def test_quitting_a_running_batch_discards_queued_commands(self):
         w = self.make_window()
@@ -1839,6 +1839,6 @@ class ReviewRegressionTest(FakeVBoxManageTest):
         self.assertTrue(wait_until(lambda: w.runner.is_busy()))
         with mock.patch.object(QMessageBox, 'question', return_value=QMessageBox.StandardButton.Yes):
             w.close()
-        self.assertEqual(w._cmd_queue, [])
+        self.assertEqual(w.operations.queue, [])
         self.assertTrue(wait_until(lambda: not w.runner.is_busy() and not w._refreshing))
         self.assertFalse(any('should-not-run' in c for c in self.calls_log()))

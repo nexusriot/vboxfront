@@ -38,6 +38,9 @@ from .persistence import (
     set_plan_mode,
     vboxmanage_problem,
 )
+from .menus import MenuRegistry
+from .palette import PaletteMixin
+from .inspect_actions import InspectActionsMixin
 from .processes import CommandRunner
 from .version import APP_VERSION
 from .features import FeatureActionsMixin
@@ -61,9 +64,11 @@ class MainWindow(
     AttachActionsMixin,
     RemovalActionsMixin,
     HealthActionsMixin,
+    InspectActionsMixin,
     ToolsActionsMixin,
     WorkflowActionsMixin,
     FeatureActionsMixin,
+    PaletteMixin,
     QMainWindow,
 ):
     """The main window: layout, selection and UI state.
@@ -81,16 +86,6 @@ class MainWindow(
 
         # Media parsed per kind on the last refresh.
         self.media: dict[str, list[MediumRecord]] = {k: [] for k in KINDS}
-        # Path to add to the library once the current command succeeds
-        # (used after `convertfromraw`, which only writes the file).
-        self._pending_library_add: tuple[str, str] | None = None
-        # Commands queued behind the currently running one (batch operations),
-        # each with its own follow-up to run when *that* command succeeds. A
-        # single shared pending-action slot cannot work for a batch: the
-        # follow-up would fire against whichever command happened to finish.
-        self._cmd_queue: list[tuple[list[str], bytes | None, object]] = []
-        self._queue_before = None
-        self._followup = None
         # uuid -> (name, size on disk before a compact), so the reclaimed space
         # can be reported as measured rather than predicted.
         self._size_before: dict[str, tuple[str, int | None]] = {}
@@ -118,9 +113,13 @@ class MainWindow(
 
         self.setAcceptDrops(True)
         self._build_ui()
+        self._init_operations()
         self._init_features()
         self._init_workflows()
         self._init_tools()
+        self._init_inspect()
+        self._init_palette()
+        self.menu_registry.build(self.menuBar())
         self._update_actions()
         self._refresh_check_vbm()
         self.refresh_media()
@@ -185,6 +184,7 @@ class MainWindow(
             )
 
     def _build_ui(self):
+        self.menu_registry = MenuRegistry()
         self.act_refresh = self._action("Refresh", self.refresh_media, "F5")
         self.act_create = self._action("Create disk…", self.create_disk, "Ctrl+N")
         self.act_add = self._action("Add file…", self.add_media_from_file)
@@ -238,39 +238,26 @@ class MainWindow(
         self.act_settings = self._action("Settings…", self.open_settings)
         act_quit = self._action("Quit", self.close, "Ctrl+Q")
 
-        menu_file = self.menuBar().addMenu("&File")
-        menu_file.addAction(self.act_export)
-        menu_file.addAction(self.act_history)
-        menu_file.addSeparator()
-        menu_file.addAction(self.act_plan_mode)
-        menu_file.addAction(self.act_settings)
-        menu_file.addSeparator()
-        menu_file.addAction(act_quit)
-
-        menu_media = self.menuBar().addMenu("&Media")
-        menu_media.addAction(self.act_refresh)
-        menu_media.addAction(self.act_details)
-        menu_media.addSeparator()
-        menu_media.addAction(self.act_create)
-        menu_media.addAction(self.act_create_diff)
-        menu_media.addAction(self.act_create_floppy)
-        menu_media.addAction(self.act_add)
-        menu_media.addAction(self.act_fromraw)
-        menu_media.addAction(self.act_import_compressed)
-        menu_media.addAction(self.act_compact_all)
-        menu_media.addAction(self.act_uuid_tools)
-        menu_media.addAction(self.act_orphans)
-        menu_media.addAction(self.act_health)
-        menu_media.addSeparator()
-        for act in (self.act_info, self.act_contents, self.act_compact, self.act_resize,
-                    self.act_convert, self.act_props, self.act_medium_props,
-                    self.act_move, self.act_encrypt, self.act_export_raw,
-                    self.act_formatfat, self.act_resolve,
-                    self.act_attach, self.act_detach):
-            menu_media.addAction(act)
-        menu_media.addSeparator()
-        menu_media.addAction(self.act_remove)
-        menu_media.addAction(self.act_undo_delete)
+        reg = self.menu_registry
+        reg.add("file", "export", self.act_export)
+        reg.add("file", "history", self.act_history)
+        reg.add("file", "settings", self.act_plan_mode, self.act_settings)
+        reg.add("file", "quit", act_quit)
+        reg.add("view", "refresh", self.act_refresh)
+        reg.add("view", "panes", self.act_details)
+        reg.add("media", "new", self.act_create, self.act_create_diff,
+                self.act_create_floppy, self.act_add)
+        reg.add("media", "transfer", self.act_fromraw, self.act_import_compressed,
+                self.act_export_raw)
+        reg.add("media", "inspect", self.act_info, self.act_contents)
+        reg.add("media", "change", self.act_resize, self.act_convert, self.act_props,
+                self.act_medium_props, self.act_move, self.act_encrypt,
+                self.act_formatfat)
+        reg.add("media", "vm", self.act_attach, self.act_detach)
+        reg.add("media", "remove", self.act_remove, self.act_undo_delete)
+        reg.add("maintenance", "compact", self.act_compact, self.act_compact_all)
+        reg.add("maintenance", "health", self.act_health, self.act_orphans)
+        reg.add("maintenance", "repair", self.act_resolve, self.act_uuid_tools)
 
         toolbar = QToolBar("Main")
         # saveState() skips (and warns about) any toolbar without an objectName,
@@ -326,8 +313,6 @@ class MainWindow(
 
         self.splitter = QSplitter(Qt.Orientation.Vertical)
         self.runner = CommandRunner()
-        self.runner.finished.connect(self._on_runner_finished)
-        self.runner.skip_requested.connect(self.skip_queue)
         self.splitter.addWidget(self.tabs)
         self.splitter.addWidget(self.runner)
         self.splitter.setStretchFactor(0, 3)
@@ -396,7 +381,7 @@ class MainWindow(
                     self.act_compact, self.act_compact_all,
                     self.act_resize, self.act_convert, self.act_props, self.act_move,
                     self.act_encrypt, self.act_create_diff, self.act_export_raw,
-                    *(getattr(self, name) for name in ("act_flatten", "act_golden")
+                    *(getattr(self, name) for name in ("act_flatten", "act_golden", "act_reclaim")
                       if hasattr(self, name))):
             act.setEnabled(is_disk)
         # formatfat writes a FAT filesystem; DVDs are read-only images.
@@ -404,11 +389,11 @@ class MainWindow(
 
     def _show_context_menu(self, pane: MediaPane, pos):
         menu = QMenu(self)
-        for act in (self.act_info, self.act_contents, self.act_props,
+        for act in (self.act_info, self.act_contents, self.act_inspect, self.act_props,
                     self.act_medium_props, self.act_attach, self.act_detach):
             menu.addAction(act)
         menu.addSeparator()
-        for act in (self.act_compact, self.act_resize, self.act_convert,
+        for act in (self.act_compact, self.act_reclaim, self.act_resize, self.act_convert,
                     self.act_move, self.act_encrypt, self.act_create_diff,
                     self.act_formatfat, self.act_resolve, self.act_flatten,
                     self.act_verify, self.act_browse,
@@ -534,7 +519,7 @@ class MainWindow(
     def open_history(self):
         dlg = CommandHistoryDialog(self)
         if dlg.exec() and dlg.rerun and self._require_idle():
-            self.runner.run(dlg.rerun)
+            self._run_single(dlg.rerun, plan=False)
 
     def copy_uuid_selected(self):
         m = self._require_selection()

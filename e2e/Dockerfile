@@ -34,12 +34,14 @@ COPY vboxfront.py ./
 COPY vboxfront_app/ ./vboxfront_app/
 COPY tests/ ./tests/
 COPY e2e/ ./e2e/
+# The contract suite, so ContractIsolationTest can prove it stays isolated.
+COPY contract/ ./contract/
 
 # The packaging inputs are not built here, but `tests/test_args.py::VersionTest`
 # reads them: it is the guard that keeps APP_VERSION, the changelog's top
 # stanza, the spec and the build scripts from drifting apart. Leaving them out
 # turned that guard into three errors instead of a check.
-COPY Makefile vboxfront.spec ./
+COPY Makefile vboxfront.spec .gitignore ./
 COPY scripts/ ./scripts/
 
 # Offscreen Qt, and a config home inside the container so QSettings has

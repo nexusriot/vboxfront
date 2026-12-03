@@ -37,7 +37,11 @@ The domain layer imports without Qt or a display.
 | `tools`, `tools_dialogs` | Window actions and dialogs for chains, bundles, TRIM, per-medium history and settings |
 | `feature_dialogs`, `features` | Recovery/trash/results/snapshot/VM dialogs and their action mixin |
 | `window`, `app` | Main window layout, selection and UI state; application startup |
-| `refresh`, `command_queue` | The refresh chain; the command queue, plan checks and runner completion |
+| `refresh`, `command_queue` | The refresh chain; the window's side of running operations |
+| `operations`, `batches` | `Operation` and `OperationController` (queue, plan mode, history, follow-ups); batch reports and their persistent store |
+| `menus`, `palette` | The named menu layout every area registers into; the command palette over it |
+| `reclaim`, `imageinfo` | Zero blocks a compact would drop, read from the VDI; header, partition table and filesystem detection (no QtWidgets) |
+| `inspect_dialogs`, `inspect_actions` | Worker threads and dialogs for the reclaim estimate and the image inspector, and their window actions |
 | `media_create`, `media_edit`, `attach_actions`, `removal`, `health_actions` | Window actions by area, as mixins of `MainWindow` |
 
 The compatibility facade reexports existing names; new production code imports
@@ -143,32 +147,66 @@ the child dies with the app, and a half-written `clonemedium` target or a
 half-encrypted image is worth one prompt. Test tear-downs must therefore leave
 nothing running — an unmocked `QMessageBox` there blocks the whole suite.
 
-**Command queue.** Batch operations (Compact all VDIs, and every action that
-takes a multi-selection) push `(args, stdin, follow-up)` tuples onto
-`_cmd_queue`; `_on_runner_finished` pops the next on success and *drops the
-whole queue* on the first failure — a failed compact usually means something
-systemic (locked medium, missing binary), and silently continuing would hide
-it.
+**Operations.** Everything the window runs is an `Operation`
+(`operations.py`): the argument list, how its secrets travel (an stdin
+buffer, 0600 files, or a streamed image), a follow-up that runs only when
+*that* command exits 0, a library entry to add on success, and the archive
+the recovery journal should record. Before 1.13 these travelled separately —
+`(args, stdin, follow-up)` tuples on a `_cmd_queue`, plus shared
+`_followup` and `_pending_library_add` slots on the window. A shared slot is
+the bug class that once made a batch remove prune the wrong library entry:
+it is claimed by whichever command happens to finish. With every piece on
+the operation, no slot is left to claim.
 
-The third element is what makes a batch possible. Single operations used to
-park their bookkeeping in a shared `_pending_library_*` slot to be applied when
-"the" command succeeded; with a queue behind it, that slot is claimed by
-whichever command happens to finish, and a batch remove would prune the wrong
-library entry. Each command now carries its own follow-up, and
-`_run_queue()` is the single entry point that starts one.
+`OperationController` (QtCore only) owns running them: one at a time through
+`CommandRunner`, the batch queue, plan mode, the batch report, command
+history, follow-ups and library adds. The window supplies `confirm_plan`
+(the `PlanDialog`), `before_start` and `finish_hook` (the recovery journal),
+and listens to `command_finished` (drift bookkeeping, the long-operation
+alert) and `drained` (undo state, refresh). `_run_single()` and
+`_run_queue()` remain as the window's entry points and build or pass
+Operations. An operation the runner refuses (busy), a declined plan, a
+skipped or dropped queue entry all call `Operation.discard()`, which removes
+password files and closes a stream that would otherwise outlive it.
+
+**Command queue.** A batch drops the *whole queue* on the first failure — a
+failed compact usually means something systemic (locked medium, missing
+binary), and silently continuing would hide it. `before_each(args)` prepares
+only the command about to run (an overwrite backup, the registry snapshot);
+returning False aborts without launching.
 
 **Single commands and plan mode.** A one-off action goes through
-`_run_single()`. In plan mode it shows the command in the same `PlanDialog`
-when `is_destructive_command()` says it changes data. That is the rule the
-history replay already uses, so "what plan mode stops" and "what a replay
-asks about" cannot drift apart. Declining clears `_followup`, which Move and
-Resolve set *before* launching. Otherwise a declined move would be applied
-by the next command that finishes. It also unlinks the encryption password
-files that `EncryptDialog.command_parts()` created for the command, because
-those normally go only when the command exits. Commands that write a new
-file, or replace one with a recoverable backup (import, export, clone), are
-not stopped. Neither are the re-run and recovery retry, which already make
-you type RUN.
+`OperationController.run()`. In plan mode it shows the command in the same
+`PlanDialog` when `is_destructive_command()` says it changes data. That is
+the rule the history replay already uses, so "what plan mode stops" and
+"what a replay asks about" cannot drift apart. A declined command never runs
+its follow-up (it is part of the operation that was not started) and its
+password files are removed. `plan=False` marks commands that write a new
+file, or replace one with a recoverable backup (create, import, export,
+clone), read-only ones (Info, a password check) and the re-run and recovery
+retry, which already make you type RUN.
+
+**Batch reports survive the window.** `BatchStore` (`batches.py`) writes each
+batch's report to QSettings as JSON whenever an item changes state — before
+a command launches as well as after it exits — keeping the newest 20. A
+report read back with no finish time was cut short: the command that was
+running reads as *interrupted* and those still waiting as *skipped*. The
+live report keeps its Operations, so its failures can be retried with their
+follow-ups and preparation. A restored one holds argument lists only —
+follow-ups are code — so the Batch results dialog offers Copy as script for
+it, never Retry. Commands that needed a password stay marked as such.
+
+**Menus by name.** `MenuRegistry` (`menus.py`) declares the menus and their
+sections up front (`MENU_LAYOUT`: File, View, Media, Maintenance, Backup).
+Areas register actions against a `(menu, section)` pair while they
+initialise, and `build()` lays the menu bar out once, after every area has
+run; separators come from section boundaries. This replaced
+`self.menuBar().actions()[1].menu()` lookups and insert-before-anchor
+placement, which broke silently when menus or anchors moved. The **command
+palette** (`palette.py`, Ctrl+Shift+P) searches the same registry with a
+subsequence match, shows each action's menu and shortcut, lists disabled
+actions greyed out without triggering them, and ranks recently used ones
+first.
 
 **Where the window code lives.** `MainWindow` keeps layout, selection, menus
 and UI state. Its actions are mixins by area (`refresh`, `command_queue`,
@@ -685,6 +723,16 @@ no display, no VirtualBox needed. `tests/__init__.py` points
   filters, VM slots and batch results.
 - `test_dialogs.py` — dialog accept-logic with `QMessageBox` mocked; the
   attach dialog runs against a canned `capture` callback.
+- `test_operations.py` — `Operation`, `OperationController` (queue, plan
+  mode, skip, password-file cleanup), batch reports and their store, the menu
+  registry and the command palette.
+- `test_inspect.py` — VDI block-map reading and the reclaim estimate,
+  MBR/GPT and filesystem detection, `dumphdinfo` parsing and the window
+  actions.
+- `test_contract_guard.py` — the contract suite's safety properties without
+  VirtualBox (see below).
+- `test_packaging.py` — the Windows build script and Inno Setup script, the
+  Makefile targets and the CI step that use them.
 - `test_window.py` — `MainWindow` integration against a **fake VBoxManage
   shell script** that serves canned listings and logs every call: populate,
   tree nesting, filter, inaccessible highlight, queue ordering and per-command
@@ -715,7 +763,7 @@ VBoxManage is replaced.
   collision message exists for. An earlier version guessed at that by
   comparing file contents, and declared two blank images of the same size
   copies of each other.
-- `e2e/test_e2e.py` drives 107 scenarios across create/remove (delete into the
+- `e2e/test_e2e.py` drives 109 scenarios across create/remove (delete into the
   trash, undo as a batch and newest-first, a DVD coming back to its own shelf,
   a failed unregister that must not move anything, and the real `--delete`
   once the trash is turned off through the Settings dialog itself),
@@ -728,11 +776,56 @@ VBoxManage is replaced.
   VM storage actions and snapshot comparisons, and (1.12.0) finding moved
   files by UUID, chain repair, backup and restore, the TRIM fix, per-medium
   history, settings transfer, single-action plan mode and the new CLI
-  subcommands.
+  subcommands. `ContractIsolationTest` runs the contract suite itself
+  (below) against a logging fake to prove its isolation.
 - Container execution uses `--network none` and requires no VirtualBox or
   display. Fixtures isolate their files and settings in temporary locations;
   a locally supplied `XDG_CONFIG_HOME` is honored by the E2E package. The container runs both
   suites, and CI runs the container.
+
+`make contract` → the **contract** suite (`contract/`) against the installed
+VirtualBox. It closes the gap the two suites above leave: the fake is
+faithful to captured output shapes but cannot notice VBoxManage changing
+them. Each test runs a builder's argv through the real binary and feeds the
+result to the app's own parser, header reader or estimator, and names the
+design assumption it pins (the description and snapshot-name traps, header
+UUIDs, the reclaim estimate equalling a real compact, in-place re-attach for
+TRIM, the literal `stdin` password file, convertfromraw not registering its
+output).
+
+Opt-in only: unless `VBOXFRONT_CONTRACT=1` exactly, importing `contract`
+changes nothing — no environment variable, no temporary folder — and every
+test skips, so a plain `unittest discover` can never reach VirtualBox. When
+opted in, `contract/__init__.py` sets isolation before the app is imported:
+`VBOX_USER_HOME`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` point into one
+temporary folder, so the run has its own VBoxSVC and VirtualBox.xml.
+
+Guard on every call: the harness's `vbm()` is the only way the suite runs
+VBoxManage, and it raises `IsolationError` unless the run folder is inside the
+system temp directory and `VBOX_USER_HOME` is set, is not one of the default
+homes (`~/.config/VirtualBox`, `~/.VirtualBox`, `~/Library/VirtualBox`) and
+resolves inside the run folder; the child gets that home explicitly. An
+opted-in run that fails the check errors rather than skips. Tear-down
+unregisters the VM and media and removes the folder — or, if isolation no
+longer holds, only removes the folder. The VM is created and configured but
+never started, so no kernel driver is needed. Not in CI.
+
+Both properties are tested without VirtualBox: `tests/test_contract_guard.py`
+runs fresh interpreters against a logging fake (an import without opt-in
+leaves the environment alone; each bad `VBOX_USER_HOME` is refused before the
+fake runs), and the e2e `ContractIsolationTest` runs the whole suite opted in
+with `VBOX_USER_HOME` aimed at a stand-in registry, then checks that every
+call ran inside one `vboxfront-contract-*` folder, that the folder is gone,
+and that the stand-in is untouched. With
+`VBOXFRONT_CONTRACT_RECORD=<dir>` each labelled output is saved per
+VirtualBox version with paths replaced by `<tmp>`.
+
+Its first run (7.2.22) confirmed three things the other suites only
+assumed: `list -l` reports variants lower-case (`fixed default`),
+`slot_occupant` sees the location `showvminfo` prints rather than a UUID
+(every caller compares it with another occupant, so that is consistent), and
+`convertfromraw` leaves its output unregistered until something opens it —
+the reason imports add a library entry.
 
 Driving modal dialogs needs `QDialog.exec` stubbed for the whole turn of the
 event loop, not just the call: Attach reads `list vms` first and builds its
@@ -749,12 +842,11 @@ them per instance and shadows the patched class attribute — the tests swap the
 whole dialog class for a stub instead.
 
 CI (`.github/workflows/ci.yml`) runs on pushes and pull requests. The unit
-job gates two independent jobs: containerised tests and binary/.deb packaging.
-The build job does not wait for E2E. Historical design notes record a real
-7.2.12 create/list/remove pass; this refactor's current real-VirtualBox smoke
-check is documented in REVIEW.md and was limited by a COM/IPC service error. The fake is faithful to the output
-shapes captured from 7.2.12, but it is still a fake: it cannot catch
-VBoxManage changing its mind about them.
+job gates three independent jobs: containerised tests, the Linux binary and
+.deb, and the Windows/macOS builds (on Windows the exe and installer). No
+build job waits for E2E. The fake is faithful to the output shapes captured
+from 7.2.12, but it is still a fake: it cannot catch VBoxManage changing its
+mind about them — that is what the contract suite is for, run locally.
 
 ## Packaging
 
@@ -771,6 +863,17 @@ canonical runtime version — the spec's bundle version and
 changelog stanza names a different version. PyInstaller does not
 cross-compile — binaries are host-arch only. `VERSION` overrides Debian
 package metadata, not the runtime or macOS bundle version.
+
+Windows: `scripts/build-windows.sh` (`make windows-exe`, `make
+windows-installer`) runs only on Windows under Git Bash or MSYS2 and refuses
+elsewhere. It builds the same spec in its own `.venv-windows`, writes
+`build/icon.ico` for the installer, and compiles `scripts/windows/vboxfront.iss`
+with Inno Setup 6. The installer takes `AppVersion` from the script (`VERSION`
+for display, the numeric `APP_VERSION` for the file version, since Windows
+file versions must be numeric) and restates neither; a fixed `AppId` makes
+upgrades replace in place; it installs per user unless the user picks all
+users; and it only warns when VirtualBox is missing, since the app's Settings
+can point at VBoxManage later. Neither the exe nor the installer is signed.
 
 ## Additional library workflows
 
@@ -893,6 +996,33 @@ every action is a visible command.
 - **CLI** (`cli.py`) reuses the parsers, builders, library and history; it
   never imports QtWidgets. `compact-all` prints its plan unless `--run`.
 
+## Looking inside images
+
+**Reclaim estimate** (`reclaim.py`). Compact drops allocated VDI blocks that
+hold only zeros, then truncates. The estimate reads the VDI header, the block
+map, and each allocated block — a 64 KiB probe first, the rest only when the
+probe is all zeros, so data blocks cost little. Fields and offsets were
+checked against `internalcommands dumphdinfo` on 7.2.22, and the figure
+against a real compact: six zeroed 1 MiB blocks predicted 6,291,456 bytes,
+and the file shrank by exactly that. Bytes past the last block the map can
+reach are counted too. A fixed image is reported as never shrinking; an
+encrypted one is refused (its blocks are ciphertext); for a differencing
+image the figure is an upper bound, since a zero block that hides parent
+data is kept. Nothing is run or written; the dialog's "Compact the disks
+that gain" goes through the normal compact batch and plan mode.
+
+**Inspector** (`imageinfo.py`). `internalcommands dumphdinfo <file>` gives the
+container header for VDI, VMDK and VHD (read-only, no registration).
+`mediumio … cat --output=-` reads the first MiB for the MBR or GPT, then 128
+KiB at each partition start (up to 16) to recognise the filesystem by its
+superblock: ext2/3/4, xfs, btrfs, NTFS, exFAT, FAT, ReFS, HFS+, APFS, ISO
+9660, swap, LVM, LUKS, BitLocker. The filesystem decides the advice on how
+to zero free space in the guest so compacting pays off, and flags volumes
+where it cannot (encrypted ones). Logical partitions inside an MBR extended
+partition are not followed. Each command run is listed in the dialog; they
+are read-only and not added to the command history, like refresh traffic.
+An encrypted medium's password goes over stdin, as for Contents.
+
 ## Known limitations
 
 | Limitation | Why / workaround |
@@ -911,9 +1041,12 @@ every action is a visible command.
 | An ETA is linear extrapolation | From the only signal there is, the percentage VBoxManage prints; a clone is not uniform work, so it is prefixed "~" and nothing is shown below 5% or in the first seconds |
 | Drift is reported, not resolved | Unexpected registry changes are noted after refresh; listings can become stale again and failed captures or library-cache invalidation may require another refresh |
 | Compressed import is gzip/bzip2/xz | All three are standard library, so nothing has to be installed. zstd and lz4 would need an external binary, and a missing one is a worse failure than not offering the format |
+| Batch retry is same-session | Reports persist, but a follow-up (trash move, library prune, overwrite backup) is code and is not saved; a restored report offers Copy as script instead of Retry |
+| Reclaim estimates read every allocated block | A probe makes data blocks cheap, but a disk full of zeroed blocks is read in full; it is VDI-only, and encrypted images cannot be estimated |
 | Undo last change is session-only | Move, re-point and Properties edits are undone by commands built from the listing before the change; after a restart the registry may have moved on, so nothing is persisted |
 | Compare contents reads everything | `mediumio cat` streams the whole guest-visible disk on both sides; a 100 GB disk is 200 GB read. Encrypted media are not offered |
 | Browse needs FUSE and a partition table | `vboximg-mount` ships with VirtualBox on Linux and macOS, not Windows, and is always read-only here. On 7.2 it refuses a blank disk ("Error parsing volumes on disk") and shows an unpartitioned filesystem only as `vhdd`. Its daemon holds the medium for a moment after unmount, so an immediate Remove can report it in use |
+| The contract suite needs VirtualBox | It runs locally against whatever version is installed (`make contract`); CI has no VirtualBox, so a release that changes an output shape is caught when someone runs it, not on every push |
 | The end-to-end suite talks to a fake | Faithful to 7.2.12's output shapes (and the 7.2.22 behaviours noted above: header UUIDs, parent-first opens, in-place re-attach), but it cannot notice VBoxManage changing them; the real-VirtualBox pass stays manual |
 | UUID search covers VDI, VHD and VMDK | Formats that store no UUID (RAW, ISO, QCOW, QED, Parallels) can only be matched by name and size; VDI headers older than 1.x are not read |
 | Bundles copy files, not snapshots | A disk a running VM writes is copied inconsistently; the window warns and the CLI refuses without `--allow-running` |

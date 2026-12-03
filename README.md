@@ -1,6 +1,6 @@
 # VBoxFront
 
-Current source version: **1.12.0**.
+Current source version: **1.14.0**.
 
 A small PyQt6 desktop frontend for `VBoxManage` media operations.
 
@@ -29,6 +29,14 @@ the open backlog lives in [ROADMAP.md](ROADMAP.md).
 - **Visible queue** — what is still waiting is listed under the output panel,
   with **Skip the rest**, which drops the queue and leaves the running
   command to finish.
+- **Batch results that outlast the window** (*File → Batch results…*) — the
+  last 20 batches and what became of each command, kept across restarts. A
+  batch the app never saw finish (a crash, a kill) shows its running command
+  as *interrupted*. Failures of the batch run in this window can be retried;
+  earlier ones can be copied as a script.
+- **Command palette** (`Ctrl+Shift+P`) — type part of any menu command
+  (`cmpall` finds *Compact all VDIs*); each row shows its menu and shortcut.
+  The menus are File, View, Media, Maintenance and Backup.
 - **Plan mode** (*File → Plan mode*) — every batch shows the exact commands
   it would run, with Copy as script and Save as…, and runs only if you say
   so there. A single action that changes data is shown the same way: resize,
@@ -76,6 +84,17 @@ the open backlog lives in [ROADMAP.md](ROADMAP.md).
 - **Compact** — reclaim unused space (`modifymedium --compact`), single disk,
   a selection, or **all VDIs in one queued batch**. Reports what it actually
   gave back, measured across the refresh that follows.
+- **Estimate reclaimable space** (*Maintenance*) — before compacting, read
+  each VDI's block map and count the allocated blocks that hold only zeros:
+  exactly what compact drops, with nothing run or written. Then compact just
+  the disks that gain. When nothing would, it says how to zero the guest's
+  free space first.
+- **Inspect header and partitions** (`Ctrl+Shift+I`) — the container header
+  (`internalcommands dumphdinfo`: format, block size, allocation, geometry,
+  UUIDs), the MBR/GPT partition table, and the filesystem on each partition
+  (ext4, xfs, btrfs, NTFS, FAT, LVM, LUKS, BitLocker, …), read through
+  `mediumio cat`. Each filesystem comes with how to make compacting pay off
+  — or a warning that an encrypted volume never will.
 - **Resize** — grow a disk (`modifymedium --resize`) in MB or GB, with the
   current → new delta shown as you type, or to an exact byte count
   (`--resizebyte`, which also takes hex and K/M/G). Shrinking is refused with
@@ -386,11 +405,13 @@ vboxfront verify-bundle BUNDLE                # exit 1 when a file is damaged
 vboxfront restore BUNDLE --into DIR
 vboxfront settings export FILE [--with-history]
 vboxfront settings import FILE [--replace] [--only library,filters,...]
+vboxfront reclaim [--json] [--all] [<vdi file|uuid|path>...]  # what compact would free
+vboxfront inspect [--json] [--kind K] [--password-file F] <medium|image>
 ```
 
 Commands that change something print a shell script unless given `--run`,
 as `compact-all` does. `history`, `verify-bundle` and `settings` work
-without VBoxManage.
+without VBoxManage, and so does `reclaim` when given VDI files.
 
 Exit code 3 means VBoxManage could not be used or a medium was not found.
 Commands run by `compact-all --run` appear in the window's command history.
@@ -403,8 +424,13 @@ Commands run by `compact-all --run` appear in the window's command history.
 - **From source:** Python 3.10+ and `PyQt6` (see `requirements.txt`).
 - **Building a binary/.deb:** `python3`, `pip`, and `binutils`
   (`strip`); `dpkg-deb` for the Debian package. `upx` is used if present.
+- **Building for Windows:** Windows with Git Bash (or MSYS2) and Python
+  3.10+; [Inno Setup 6](https://jrsoftware.org/isinfo.php) for the
+  installer.
 - **Running `make e2e`:** Docker. (`make test` and `make e2e-local` need
   neither Docker nor VirtualBox.)
+- **Running `make contract`:** VirtualBox with `VBoxManage` (no VM is
+  started, so no kernel driver is needed).
 
 ## Running from source
 
@@ -453,9 +479,41 @@ display. To run the end-to-end suite against the host Python instead:
 make e2e-local
 ```
 
+```sh
+make contract
+```
+
+Runs the **contract** suite (`contract/`) against the VirtualBox installed on
+this machine: VBoxFront's command builders go through the real `VBoxManage`,
+and its parsers, header readers and estimators read what comes back. It
+covers listings and backends, the description and snapshot-name parser traps,
+differencing chains and UUID collisions, move and re-point, clone, raw export
+and streamed import, FAT and ISO detection, the reclaim estimate against a
+real compact, the inspector, encryption over stdin, and attach, detach, TRIM
+flags and snapshots on a VM that is never started.
+
+Everything happens in a temporary `VBOX_USER_HOME`, so the run has its own
+VBoxSVC and registry and never sees your media or VMs; every call refuses to
+run outside it, and the folder is removed afterwards. The suite is skipped
+unless `VBOXFRONT_CONTRACT=1` (which `make contract` sets); point
+`VBOXFRONT_CONTRACT_VBM` at another binary to test that one.
+`make contract-record` also saves each captured output, with temporary paths
+replaced by `<tmp>`, under `contract/fixtures/<version>/` — the material for
+refreshing parser fixtures and the e2e fake when a release changes a shape.
+It is not part of CI, which has no VirtualBox.
+
+The guard itself is tested without VirtualBox: `tests/test_contract_guard.py`
+checks that importing the suite without opt-in changes nothing and that
+`vbm()` refuses an unset, foreign or default `VBOX_USER_HOME`, and the e2e
+`ContractIsolationTest` runs the whole suite opted in — with `VBOX_USER_HOME`
+pointing at a stand-in for your own registry — against a logging fake
+`VBoxManage`, asserting that every call stayed in the run's temporary folder,
+that the folder was removed, and that the stand-in registry was not touched.
+
 CI (GitHub Actions) runs on pushes and pull requests. After the unit job
-passes, the containerised test job and the binary/.deb build job run
-independently; packaging is not gated on E2E success.
+passes, the containerised test job, the Linux binary/.deb job and the
+Windows/macOS build job run independently; packaging is not gated on E2E
+success. The Windows job uploads both `vboxfront.exe` and the installer.
 
 ## Building
 
@@ -464,6 +522,8 @@ The `Makefile` is a thin wrapper over the scripts in `scripts/`.
 ```sh
 make            # build a standalone binary -> dist/vboxfront
 make deb        # build a Debian package    -> dist/vboxfront_<ver>_<arch>.deb
+make windows-exe        # Windows: standalone exe     -> dist/vboxfront.exe
+make windows-installer  # Windows: Inno Setup installer -> dist/vboxfront-<ver>-setup.exe
 make run        # run from source (sets up a local .venv)
 make test       # run the unit test suite
 make clean      # remove build/, dist/, .venv and PyInstaller caches
@@ -476,6 +536,19 @@ inside a project-local `.venv` so they never touch system Python packages.
 
 PyInstaller cannot cross-compile, so the binary and `.deb` are always built
 for the **host architecture**.
+
+### Windows
+
+`make windows-exe` and `make windows-installer` run `scripts/build-windows.sh`
+on Windows from Git Bash (or MSYS2); anywhere else they stop with a message.
+The script uses its own `.venv-windows`, renders the icon, and builds
+`dist/vboxfront.exe` with the same spec. The installer target then compiles
+`scripts/windows/vboxfront.iss` with Inno Setup 6 (`ISCC.exe` from `$ISCC`,
+`PATH` or its default folder) into `dist/vboxfront-<ver>-setup.exe`: a per-user
+install by default (no administrator prompt, all users optional), Start menu
+entry, optional desktop icon, an uninstaller, and in-place upgrades. VirtualBox
+is not bundled; the installer only warns when it cannot find it. CI builds and
+uploads both on its Windows runner.
 
 ### Versioning
 
@@ -520,11 +593,13 @@ vboxfront_app/        Application package (domain, services, Qt UI)
   version.py          Single source of the application version
   app.py              QApplication startup, or the CLI when given a subcommand
   cli.py              Headless subcommands (list, health, space, compact-all, verify,
-                      locate, chain, history, fix-discard, backup, restore, settings)
+                      locate, chain, history, fix-discard, backup, restore, settings,
+                      reclaim, inspect)
   locate.py           UUIDs from image headers; moved-file search; parent-first order
   chains.py           Differencing-chain tracing and repair planning (no Qt)
   bundles.py          Backup bundles: copy, manifest, verify, restore (no Qt)
   settings_io.py      Settings export/import
+  compression.py      Gzip/xz/bzip2 import streams and size measurement
   tools.py            Window actions for the above; tools_dialogs.py their dialogs
   icon.svg            Application icon (window, .desktop, PyInstaller)
   constants.py        CLI/UI vocabulary and capability flags
@@ -542,16 +617,23 @@ vboxfront_app/        Application package (domain, services, Qt UI)
   measurement.py      Cancellable archive worker and size cache
   snapshots.py        Snapshot validation and comparison
   library_views.py    Saved filters and VM slot models
-  batches.py          Batch outcome model
+  batches.py          Batch reports and their persistent store
+  operations.py       Operation and OperationController: queue, plan mode, history
+  menus.py            Named menu layout every area registers into
+  palette.py          Command palette over the menu registry
+  reclaim.py          Zero blocks a compact would drop, read from the VDI (no Qt)
+  imageinfo.py        Header, partition table and filesystem detection
+  inspect_dialogs.py  Reclaim and inspector dialogs; inspect_actions.py their actions
   processes.py        Visible and captured QProcess runners
   widgets.py          Media tree, details and shared widgets
   theme.py            Palette-based semantic colours
-  *_dialogs.py        Dialog groups; attach_dialog.py handles attachments
+  *_dialogs.py        Dialog groups; attach_dialog.py handles attachments,
+                      locate_dialog.py the moved-file search
   features.py         Recovery and library-view UI actions
   feature_dialogs.py  Recovery, trash, results, comparison and VM views
   window.py           Main window: layout, selection, UI state, menus
   refresh.py          Refresh chain, library re-opens, drift and reclaim reports
-  command_queue.py    Batch queue, single-command plan check, runner completion
+  command_queue.py    The window's side of running operations (plan dialog, hooks)
   media_create.py     Create, add, import and export actions
   media_edit.py       Actions on selected media (compact, resize, convert, …)
   attach_actions.py   Attach and detach
@@ -561,6 +643,7 @@ vboxfront.spec        PyInstaller spec (onefile, windowed)
 requirements.txt      Runtime Python dependency (PyQt6)
 tests/                Unit tests (stdlib unittest, offscreen Qt)
 e2e/                  Hermetic end-to-end suite + stateful fake VBoxManage
+contract/             Builders/parsers against the real VBoxManage (`make contract`)
 e2e/Dockerfile        Container the end-to-end suite runs in
 e2e/run.sh            Build and run it (`make e2e`)
 .dockerignore         Keeps the e2e build context to the sources it copies
@@ -572,9 +655,12 @@ Makefile              Wrapper over scripts/*.sh
 scripts/build.sh      PyInstaller build / run / test (provisions a local .venv)
 scripts/build-deb.sh  Assembles the .deb from the built binary
 scripts/deb/          control.tpl + desktop entry + changelog
+scripts/build-windows.sh  Windows exe and installer (`make windows-exe` / `windows-installer`)
+scripts/windows/      vboxfront.iss, the Inno Setup installer script
 scripts/render_icon.py  Rasterises icon.svg for the Windows/macOS builds
 .github/workflows/    CI: unit tests + containerised e2e + .deb + Windows/macOS builds
-build/                PyInstaller workdir (gitignored)
+build/                PyInstaller workdir and rendered icons (gitignored)
+dist/                 Build outputs: binary, .deb, .exe, installer (gitignored)
 ```
 
 ## Notes & limitations

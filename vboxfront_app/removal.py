@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import QMessageBox
 import os
 import time
 
+from .operations import Operation
 from .domain import child_names, parse_in_use_entry
 from .media_dialogs import RemoveDialog
 from .models import TrashedFile
@@ -77,9 +78,10 @@ class RemovalActionsMixin:
                 args.append("--delete")
             # Per-command, not a shared pending slot: in a batch the shared one
             # would be claimed by whichever command finished.
-            entries.append((
-                args, None,
-                self._removal_followup(kind, m.location, batch if use_trash else None),
+            entries.append(Operation(
+                args,
+                followup=self._removal_followup(kind, m.location,
+                                                batch if use_trash else None),
             ))
         # After the queue starts, never before: a refused queue would leave an
         # undo entry for a delete that is not going to happen. The follow-ups

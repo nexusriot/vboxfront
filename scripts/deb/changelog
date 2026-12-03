@@ -1,3 +1,36 @@
+vboxfront (1.14.0) unstable; urgency=medium
+
+  * Contract tests (make contract): builders and parsers against the real
+    VBoxManage in a private VBOX_USER_HOME, opt-in only, with every call
+    refused outside it; the guard is unit-tested and checked end to end
+    against a logging fake.
+  * Windows: make windows-exe and make windows-installer (Inno Setup 6);
+    CI uploads the installer.
+
+ -- Vlad Ananyev <vlananyev@gmail.com>  Thu, 03 Dec 2026 23:59:00 +0300
+
+vboxfront (1.13.0) unstable; urgency=medium
+
+  * Operations: every command is a typed Operation carrying its own
+    follow-up, password files, library entry and journal context, run by an
+    OperationController that owns the queue, plan mode, batch reports and
+    history. Removes the shared follow-up and pending-library slots. A
+    refused, skipped or dropped command now removes its password files.
+  * Batch results survive restarts: the last 20 batches, saved as they
+    progress; a batch cut short reads back with its command interrupted.
+    Earlier batches copy as a script; retry stays within the session.
+  * Menus are declared by name (File, View, Media, Maintenance, Backup)
+    instead of being found by position.
+  * Command palette (Ctrl+Shift+P) over every menu command.
+  * Estimate reclaimable space: count the zero blocks a compact would drop
+    by reading the VDI block map, then compact only the disks that gain.
+  * Inspect header and partitions (Ctrl+Shift+I): dumphdinfo header, MBR or
+    GPT table and the filesystem on each partition, with advice on zeroing
+    free space so compacting pays off.
+  * CLI: reclaim and inspect.
+
+ -- Vlad Ananyev <vlananyev@gmail.com>  Thu, 03 Dec 2026 00:00:00 +0300
+
 vboxfront (1.12.0) unstable; urgency=medium
 
   * Find a moved image by the UUID stored in its VDI, VHD or VMDK header

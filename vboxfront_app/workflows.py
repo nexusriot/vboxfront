@@ -11,6 +11,7 @@ from PyQt6.QtCore import QTimer, QUrl
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 
+from .operations import Operation
 from .commands import attach_args
 from .disk_dialogs import FlattenDialog
 from .domain import (
@@ -50,31 +51,29 @@ class WorkflowActionsMixin:
         self.image_mounts.mounted.connect(self._image_mounted)
         self.image_mounts.failed.connect(self._image_mount_failed)
         self.image_mounts.note.connect(self.runner.note)
-        media_menu = self.menuBar().actions()[1].menu()
         self.act_flatten = self._action('Flatten chain…', self.flatten_selected)
         self.act_verify = self._action('Compare contents…', self.verify_selected)
         self.act_golden = self._action('Golden image for VMs…', self.golden_image_selected)
         self.act_browse = self._action('Browse files (read-only)…', self.browse_selected)
         self.act_unmount = self._action('Unmount browsed images', self.unmount_browsed)
         self.act_unmount.setEnabled(False)
-        anchor = self.act_attach
-        for act in (self.act_flatten, self.act_verify, self.act_browse, self.act_unmount):
-            media_menu.insertAction(anchor, act)
-        media_menu.insertAction(self.act_detach, self.act_golden)
-        media_menu.insertSeparator(self.act_attach)
+        reg = self.menu_registry
+        reg.add('media', 'inspect', self.act_verify, self.act_browse, self.act_unmount)
+        reg.add('media', 'vm', self.act_golden)
+        reg.add('maintenance', 'repair', self.act_flatten)
 
     # ---- verify ------------------------------------------------------------
 
     def _run_clone(self, dlg, source: MediumRecord):
         """Run a single clone/flatten, then verify it when the dialog asked to."""
+        followup = None
         if dlg.verify_check.isChecked():
             target = dlg.target_path
             sources = [medium_source('disk', source),
                        VerifySource(os.path.basename(target), target, 'disk',
                                     expected_bytes=medium_source('disk', source).expected_bytes)]
-            self._followup = lambda: QTimer.singleShot(0, lambda: self._open_verify(sources))
-        if not self.runner.run(dlg.args(source.uuid)):
-            self._followup = None
+            followup = lambda: QTimer.singleShot(0, lambda: self._open_verify(sources))  # noqa: E731
+        self._run_single(dlg.args(source.uuid), followup=followup, plan=False)
 
     def _open_verify(self, sources: list[VerifySource]):
         vbm = vboxmanage_path()
@@ -193,7 +192,7 @@ class WorkflowActionsMixin:
             return
         entries = []
         if not multiattach:
-            entries.append((['modifymedium', 'disk', m.uuid, '--type', 'multiattach'], None, None))
+            entries.append(Operation(['modifymedium', 'disk', m.uuid, '--type', 'multiattach']))
         for vm_uuid, _vm_name, (controller, port, device) in dlg.chosen:
             entries.append((attach_args(vm_uuid, controller, port, device, 'disk', m.uuid),
                             None, None))

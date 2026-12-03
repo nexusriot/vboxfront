@@ -5,9 +5,12 @@
 #
 #   make              # standalone binary -> dist/vboxfront
 #   make deb           # .deb for the host arch -> dist/vboxfront_<ver>_<arch>.deb
+#   make windows-exe   # Windows only: dist/vboxfront.exe
+#   make windows-installer  # Windows only: dist/vboxfront-<ver>-setup.exe (Inno Setup 6)
 #   make run           # run from source in a local .venv
 #   make test          # unit suite (offscreen Qt, no display)
 #   make e2e           # unit + end-to-end suite in Docker (no VirtualBox)
+#   make contract      # builders/parsers against the real VBoxManage, isolated
 #   make clean         # remove build artifacts and .venv
 #   make VERSION=1.2.3 deb   # override the version string
 #
@@ -18,6 +21,7 @@
 SHELL    := /usr/bin/env bash
 BUILD    := ./scripts/build.sh
 DEB      := ./scripts/build-deb.sh
+WINDOWS  := ./scripts/build-windows.sh
 E2E      := ./e2e/run.sh
 DIST     := dist
 APPVER   := $(shell sed -n 's/^APP_VERSION = "\(.*\)"/\1/p' vboxfront_app/version.py)
@@ -26,7 +30,7 @@ export VERSION
 
 .DEFAULT_GOAL := build
 
-.PHONY: build deb run test e2e e2e-local clean version help
+.PHONY: build deb windows-exe windows-installer run test e2e e2e-local contract contract-record clean version help
 
 ## build: PyInstaller standalone binary -> dist/vboxfront
 build:
@@ -35,6 +39,14 @@ build:
 ## deb: Debian package for the host architecture
 deb:
 	$(DEB)
+
+## windows-exe: standalone Windows binary -> dist/vboxfront.exe (run on Windows, Git Bash)
+windows-exe:
+	$(WINDOWS) exe
+
+## windows-installer: windows-exe plus an Inno Setup installer -> dist/vboxfront-<ver>-setup.exe
+windows-installer:
+	$(WINDOWS) installer
 
 ## run: run from source (provisions .venv on first use)
 run:
@@ -51,6 +63,15 @@ e2e:
 ## e2e-local: the end-to-end suite against the host Python, without Docker
 e2e-local:
 	QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s e2e -t . -v
+
+## contract: builders and parsers against the installed VBoxManage, in a private VBOX_USER_HOME
+contract:
+	VBOXFRONT_CONTRACT=1 QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s contract -t . -v
+
+## contract-record: as contract, also saving each captured output under contract/fixtures/<version>/
+contract-record:
+	VBOXFRONT_CONTRACT=1 VBOXFRONT_CONTRACT_RECORD=contract/fixtures QT_QPA_PLATFORM=offscreen \
+		python3 -m unittest discover -s contract -t . -v
 
 ## clean: remove build/, dist/, .venv and PyInstaller caches
 clean:

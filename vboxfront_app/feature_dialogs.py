@@ -6,6 +6,7 @@ from PyQt6.QtCore import Qt, QUrl
 from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (
     QApplication,
+    QComboBox,
     QDialog,
     QVBoxLayout,
     QHBoxLayout,
@@ -17,6 +18,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QInputDialog,
 )
+from .commands import plan_script
 from .domain import format_bytes, format_mbytes, rerun_blocker, is_destructive_command
 from .reports import space_report_text
 from .verify import VerifyTask, verdict
@@ -179,36 +181,94 @@ class RecoveryDialog(QDialog):
 
 
 class BatchResultsDialog(QDialog):
-    def __init__(self, report, parent=None):
+    """Recent batches and what became of each command.
+
+    The batch run in this window keeps its operations, so its failures can
+    be retried with their follow-ups. Batches read back from settings hold
+    argument lists only and offer Copy instead.
+    """
+
+    def __init__(self, reports, parent=None):
         super().__init__(parent)
-        self.report = report
+        if not isinstance(reports, (list, tuple)):
+            reports = [reports]
+        self.reports = list(reports)
         self.retry = []
         self.setWindowTitle('Batch results')
-        self.resize(850, 420)
+        self.resize(900, 460)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel(report.summary()))
+        self.picker = QComboBox()
+        for report in self.reports:
+            self.picker.addItem(report.label())
+        self.picker.currentIndexChanged.connect(self._show_report)
+        layout.addWidget(self.picker)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        layout.addWidget(self.summary)
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels(['Result', 'Exit', 'Command'])
         self.tree.setSelectionMode(self.tree.SelectionMode.ExtendedSelection)
         layout.addWidget(self.tree)
+        row = QHBoxLayout()
+        self.retry_btn = QPushButton('Retry selected failures…')
+        self.retry_btn.clicked.connect(self.retry_failed)
+        copy_btn = QPushButton('Copy failed and skipped as script')
+        copy_btn.clicked.connect(self.copy_unfinished)
+        close_btn = QPushButton('Close')
+        close_btn.clicked.connect(self.accept)
+        for button in (self.retry_btn, copy_btn, close_btn):
+            row.addWidget(button)
+        layout.addLayout(row)
+        self._show_report(0)
+
+    @property
+    def report(self):
+        return self.selected_report()
+
+    def selected_report(self):
+        index = max(self.picker.currentIndex(), 0)
+        return self.reports[index] if self.reports else None
+
+    def _show_report(self, _index):
+        report = self.selected_report()
+        self.tree.clear()
+        if report is None:
+            return
+        text = report.summary()
+        if report.restored:
+            text += ('. Read back from a previous session: commands can be copied, '
+                     'not retried here, because their follow-up steps are not saved.')
+        self.summary.setText(text)
+        self.retry_btn.setEnabled(not report.restored)
         for result in report.items:
-            item = QTreeWidgetItem([result.state, str(result.code if result.code is not None else ''), shlex.join(result.args)])
+            item = QTreeWidgetItem([result.state, str(result.code if result.code is not None else ''),
+                                    shlex.join(result.args)])
             item.setData(0, Qt.ItemDataRole.UserRole, result)
             self.tree.addTopLevelItem(item)
-        action_row(layout, [('Retry selected failures…', self.retry_failed), ('Close', self.accept)])
+
+    def copy_unfinished(self):
+        report = self.selected_report()
+        if report is None:
+            return
+        commands = [i.args for i in report.items if i.state in ('failed', 'skipped', 'interrupted')]
+        if commands:
+            QApplication.clipboard().setText(plan_script(commands))
 
     def retry_failed(self):
+        report = self.selected_report()
+        if report is None or report.restored:
+            return
         selected = [i.data(0, Qt.ItemDataRole.UserRole) for i in self.tree.selectedItems()]
         failed = [i for i in selected if i.state == 'failed']
         if not failed:
             return
-        if any(i.entry[1] is not None or rerun_blocker(shlex.join(['VBoxManage', *i.args])) for i in failed):
+        if any(i.needs_secret() or rerun_blocker(shlex.join(['VBoxManage', *i.args])) for i in failed):
             QMessageBox.warning(self, 'Cannot retry', 'Commands needing stdin or expired password files must use their original dialog.')
             return
         typed, ok = QInputDialog.getText(self, 'Retry failed commands',
             f'Retry {len(failed)} failed command(s)? Type RUN to confirm.')
         if ok and typed == 'RUN':
-            self.retry = [i.entry for i in failed]
+            self.retry = [i.op for i in failed]
             self.accept()
 
 

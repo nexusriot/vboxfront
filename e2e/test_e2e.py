@@ -205,7 +205,7 @@ class E2ECase(unittest.TestCase):
         return wait_until(
             lambda: not self.window._refreshing
             and not self.window.runner.is_busy()
-            and not self.window._cmd_queue
+            and not self.window.operations.queue
             and not self.captures_running(),
             timeout,
         )
@@ -2081,7 +2081,7 @@ class SinglePlanModeTest(E2ECase):
             script = self.plan(w.move_selected, 0)
         self.assertIn("--move", script)
         self.assertTrue(os.path.exists(medium["location"]))
-        self.assertIsNone(w._followup)
+        self.assertIsNone(w.operations.current)
         # The next command that does run must not apply the declined move.
         vboxfront.set_plan_mode(False)
         w.show_info_selected()
@@ -2241,7 +2241,7 @@ class ModularFeaturesTest(E2ECase):
         args = vboxfront.clone_args('disk', 'missing-source', target)
         w._run_queue([(args, None, None)], 'clone')
         self.assertTrue(self.settled())
-        report = w._batch_report
+        report = w.operations.report
         self.assertEqual(report.items[0].state, 'failed')
         # The original UUID becomes available again before the guarded retry.
         state = self.read_state()
@@ -2257,7 +2257,7 @@ class ModularFeaturesTest(E2ECase):
             w.open_batch_results()
         self.assertTrue(self.settled())
         self.assertTrue(os.path.exists(target))
-        self.assertEqual(w._batch_report.items[0].state, 'succeeded')
+        self.assertEqual(w.operations.report.items[0].state, 'succeeded')
 
     def test_vm_storage_view_attaches_and_detaches_a_slot(self):
         medium = self.seed_disk("source.vdi", capacity_mb=2)
@@ -2628,6 +2628,93 @@ class ToolsCliTest(E2ECase):
         code, out = self.cli("history", disk["uuid"])
         self.assertEqual(code, 0)
         self.assertIn("--compact", out)
+
+
+
+class ContractIsolationTest(unittest.TestCase):
+    """The whole contract suite, opted in, against a logging VBoxManage.
+
+    The contract suite talks to the real VirtualBox, so its isolation is the
+    one thing that must hold even when everything else goes wrong. Here it
+    runs end to end in a child process whose HOME holds a stand-in for the
+    user's own registry and whose VBOX_USER_HOME points straight at it — the
+    worst case. The stand-in VBoxManage logs the VBOX_USER_HOME of every call
+    and fails everything but --version, so most contract tests fail; that is
+    expected and not what is checked. What is checked: every call ran inside
+    the run's own temporary folder, the folder is gone afterwards, and the
+    user's registry was never touched. Without opt-in, nothing runs at all.
+    """
+
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix="vboxfront-isolation-")
+        self.addCleanup(shutil.rmtree, self.base, True)
+        self.home = os.path.join(self.base, "home")
+        self.tmp = os.path.join(self.base, "tmp")
+        self.registry = os.path.join(self.home, ".config", "VirtualBox")
+        os.makedirs(self.registry)
+        os.makedirs(self.tmp)
+        self.sentinel = os.path.join(self.registry, "VirtualBox.xml")
+        with open(self.sentinel, "w") as handle:
+            handle.write("<VirtualBox>the user's own registry</VirtualBox>\n")
+        self.log = os.path.join(self.base, "calls.log")
+        self.fake = os.path.join(self.base, "VBoxManage")
+        with open(self.fake, "w") as handle:
+            handle.write(
+                "#!/bin/sh\n"
+                f'echo "$VBOX_USER_HOME|$*" >> "{self.log}"\n'
+                'if [ "$1" = "--version" ]; then echo 7.2.22r1; exit 0; fi\n'
+                "exit 1\n")
+        os.chmod(self.fake, 0o755)
+
+    def run_contract(self, **extra) -> str:
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("VBOXFRONT_CONTRACT", "XDG_")) and k != "VBOX_USER_HOME"}
+        env.update(HOME=self.home, TMPDIR=self.tmp, VBOX_USER_HOME=self.registry,
+                   VBOXFRONT_CONTRACT_VBM=self.fake, QT_QPA_PLATFORM="offscreen", **extra)
+        import subprocess
+        done = subprocess.run(
+            [sys.executable, "-m", "unittest", "discover", "-s", "contract", "-t", "."],
+            cwd=ROOT, env=env, capture_output=True, text=True, timeout=600)
+        return done.stderr
+
+    def calls(self) -> list[tuple[str, str]]:
+        if not os.path.exists(self.log):
+            return []
+        with open(self.log) as handle:
+            return [tuple(line.split("|", 1)) for line in handle.read().splitlines()]
+
+    def assert_registry_untouched(self):
+        self.assertEqual(sorted(os.listdir(self.registry)), ["VirtualBox.xml"])
+        with open(self.sentinel) as handle:
+            self.assertIn("the user's own registry", handle.read())
+
+    def test_opted_in_every_call_stays_in_the_run_folder(self):
+        output = self.run_contract(VBOXFRONT_CONTRACT="1")
+        calls = self.calls()
+        self.assertGreater(len(calls), 10, f"the suite barely ran:\n{output[-2000:]}")
+        real_tmp = os.path.realpath(self.tmp)
+        roots = set()
+        for home, args in calls:
+            self.assertTrue(home, f"VBoxManage {args} ran with VBOX_USER_HOME unset")
+            resolved = os.path.realpath(home)
+            self.assertNotEqual(resolved, os.path.realpath(self.registry),
+                                f"VBoxManage {args} ran against the user's registry")
+            relative = os.path.relpath(resolved, real_tmp)
+            self.assertFalse(relative.startswith(".."), f"{args} ran in {home}")
+            self.assertTrue(relative.startswith("vboxfront-contract-"), f"{args} ran in {home}")
+            roots.add(relative.split(os.sep)[0])
+        self.assertEqual(len(roots), 1, f"calls spread over several run folders: {roots}")
+        # The cleanup step ran (it lists what to unregister) and removed the folder.
+        self.assertIn("list hdds", [args for _home, args in calls])
+        self.assertEqual(os.listdir(self.tmp), [], "the run folder was left behind")
+        self.assert_registry_untouched()
+
+    def test_without_opt_in_nothing_runs(self):
+        output = self.run_contract()
+        self.assertRegex(output, r"OK \(skipped=\d+\)")
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(os.listdir(self.tmp), [])
+        self.assert_registry_untouched()
 
 
 if __name__ == "__main__":

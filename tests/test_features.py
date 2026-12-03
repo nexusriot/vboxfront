@@ -401,7 +401,7 @@ class FeatureIntegrationTest(FakeVBoxManageTest):
         second = report.start(); second.state, second.code = 'failed', 1
         report.skip_waiting()
         self.assertEqual(report.summary(), '1 succeeded, 1 failed, 1 skipped')
-        self.assertEqual(report.items[1].entry, entries[1])
+        self.assertEqual(report.items[1].args, entries[1][0])
 
     def test_results_dialog_retries_only_confirmed_selected_failures(self):
         self.make_window()
@@ -413,7 +413,7 @@ class FeatureIntegrationTest(FakeVBoxManageTest):
         dlg.tree.topLevelItem(1).setSelected(True)
         with mock.patch('vboxfront_app.feature_dialogs.QInputDialog.getText', return_value=('RUN', True)):
             dlg.retry_failed()
-        self.assertEqual(dlg.retry, [report.items[0].entry])
+        self.assertEqual(dlg.retry, [report.items[0].op])
 
     def test_results_dialog_refuses_replaying_stdin(self):
         self.make_window()

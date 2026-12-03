@@ -8,6 +8,7 @@ from __future__ import annotations
 from PyQt6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
 import os
 
+from .operations import Operation
 from .commands import export_raw_args
 from .constants import DISK_EXT, DISK_FORMATS, KIND_META
 from .disk_dialogs import (
@@ -31,7 +32,7 @@ class MediaCreateMixin:
     def create_disk(self):
         dlg = CreateDiskDialog(self.backends, self)
         if dlg.exec() and self._require_idle():
-            self.runner.run(dlg.args())
+            self._run_single(dlg.args(), plan=False)
 
     def create_diff(self):
         m = self._require_selection()
@@ -48,7 +49,7 @@ class MediaCreateMixin:
                 return
         dlg = CreateDiffDialog(m, self.backends, self)
         if dlg.exec() and self._require_idle():
-            self.runner.run(dlg.args())
+            self._run_single(dlg.args(), plan=False)
 
     def create_floppy(self):
         if not self._require_idle():
@@ -57,7 +58,7 @@ class MediaCreateMixin:
         if dlg.exec() and self._require_idle():
             # createmedium registers what it creates, so unlike Import RAW this
             # needs no library entry to survive a VBoxSVC restart.
-            self.runner.run(dlg.args())
+            self._run_single(dlg.args(), plan=False)
 
     def add_media_from_file(self):
         kind = self.current_kind()
@@ -102,8 +103,8 @@ class MediaCreateMixin:
             return
         # convertfromraw only writes the file; remember it in the library once
         # it completes so the refresh picks it up.
-        self._pending_library_add = ("disk", dst)
-        self.runner.run(["convertfromraw", src, dst, "--format", fmt])
+        self._run_single(["convertfromraw", src, dst, "--format", fmt],
+                         library_add=("disk", dst), plan=False)
 
     def import_compressed(self):
         """Import a .gz/.bz2/.xz raw image straight into a managed format."""
@@ -126,10 +127,10 @@ class MediaCreateMixin:
             return
         # convertfromraw only writes the file; the library entry is what keeps
         # the result visible, exactly as for the uncompressed import.
-        self._pending_library_add = ("disk", dlg.target)
-        self._archive_context = (src, dlg.size_bytes)
-        self.runner.run(dlg.args(), stdin_stream=stream,
-                        stdin_total=dlg.size_bytes)
+        self._run_single(Operation(dlg.args(), stdin_stream=stream,
+                                   stdin_total=dlg.size_bytes,
+                                   library_add=("disk", dlg.target),
+                                   archive=(src, dlg.size_bytes)), plan=False)
 
     def export_raw(self):
         """Clone a disk out to a flat raw image (`clonemedium --format RAW`)."""
@@ -185,7 +186,7 @@ class MediaCreateMixin:
         if overwrite and not self._clear_target(path):
             return
         remember_folder("export", path)
-        self.runner.run(export_raw_args(m.uuid, path))
+        self._run_single(export_raw_args(m.uuid, path), plan=False)
 
 
 def ask_target_format_and_path(parent, src_path: str, default_fmt: str = "VDI"):
